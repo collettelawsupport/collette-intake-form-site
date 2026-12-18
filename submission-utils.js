@@ -215,8 +215,32 @@ async function postToPowerAutomate(payload, options = {}) {
 
 // Forge Ledger's intake CRM is a second destination for the same payload, sent after Power
 // Automate. It is optional (no URL, no send) and never fails a submission: any error is logged,
-// without the payload, and the submitter still gets their answer from the Power Automate step.
-async function postToForge(payload) {
+// without the payload, the URL or the secret, and the submitter still gets their answer from the
+// Power Automate step.
+//
+// It never makes a submission that Power Automate accepted run past the function's time limit:
+// a handler passes the time it started (options.startedAt), and the send gets only what is left
+// of FORGE_INTAKE_BUDGET_MS (the whole function's allowance, 9000 ms unless set) after a margin
+// for building the response. With too little left it is skipped and the skip is logged.
+const FORGE_DEFAULT_TIMEOUT_MS = 5000;
+const FORGE_DEFAULT_BUDGET_MS = 9000;
+const FORGE_RESPONSE_MARGIN_MS = 500;
+const FORGE_SHORTEST_ATTEMPT_MS = 250;
+
+function positiveMilliseconds(value, fallback) {
+  const parsed = Number.parseInt(String(value === undefined ? '' : value), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+// What may be logged about a failed send: the error's class and the network code, never its
+// message, which can repeat the URL or a header value.
+function forgeFailureReason(error) {
+  const name = error && typeof error.name === 'string' ? error.name : 'Error';
+  const code = error && error.cause && typeof error.cause.code === 'string' ? error.cause.code : '';
+  return code ? `${name} (${code})` : name;
+}
+
+async function postToForge(payload, options = {}) {
   const url = process.env.FORGE_INTAKE_WEBHOOK_URL || '';
   const secret = process.env.FORGE_INTAKE_WEBHOOK_SECRET || '';
   if (!url) return { status: null, skipped: true };
@@ -225,7 +249,18 @@ async function postToForge(payload) {
     return { status: null, skipped: true };
   }
 
-  const timeoutMs = Number.parseInt(process.env.FORGE_INTAKE_TIMEOUT_MS || '5000', 10);
+  let timeoutMs = positiveMilliseconds(process.env.FORGE_INTAKE_TIMEOUT_MS, FORGE_DEFAULT_TIMEOUT_MS);
+  if (Number.isFinite(options.startedAt)) {
+    const budgetMs = positiveMilliseconds(process.env.FORGE_INTAKE_BUDGET_MS, FORGE_DEFAULT_BUDGET_MS);
+    const now = typeof options.now === 'function' ? options.now() : Date.now();
+    const leftMs = budgetMs - (now - options.startedAt) - FORGE_RESPONSE_MARGIN_MS;
+    if (leftMs < FORGE_SHORTEST_ATTEMPT_MS) {
+      console.warn(`Forge intake webhook skipped for a ${payload.submissionType} submission: no time left in this request.`);
+      return { status: null, skipped: true };
+    }
+    timeoutMs = Math.min(timeoutMs, leftMs);
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -234,6 +269,8 @@ async function postToForge(payload) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secret}` },
       body: JSON.stringify(payload),
+      // A redirect is never followed: the payload goes to the configured address or nowhere.
+      redirect: 'error',
       signal: controller.signal,
     });
     await response.text();
@@ -242,7 +279,7 @@ async function postToForge(payload) {
     }
     return { status: response.status, skipped: false };
   } catch (error) {
-    const reason = error.name === 'AbortError' ? `timed out after ${timeoutMs} ms` : error.message;
+    const reason = controller.signal.aborted ? `timed out after ${timeoutMs} ms` : forgeFailureReason(error);
     console.error(`Forge intake webhook failed for a ${payload.submissionType} submission: ${reason}`);
     return { status: null, skipped: false };
   } finally {

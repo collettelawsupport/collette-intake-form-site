@@ -84,9 +84,12 @@ Set these in Netlify's environment variable UI, CLI, or API. Do not put the real
 - `INCLUDE_TEMPLATE_BASE64` - optional. Usually leave this unset. Set to `true` only if you want the original automation template included in the online submission payload for troubleshooting.
 - `FORGE_INTAKE_WEBHOOK_URL` - optional. Forge Ledger's intake endpoint: on staging `https://forge-ledger-staging.onrender.com/api/v1/crm/intake-submissions`, later `https://app.collette.law/api/v1/crm/intake-submissions`. When set, every online submission and manual upload is also sent there, with the same JSON as Power Automate, after the Power Automate step. Leave it unset and nothing is sent to Forge.
 - `FORGE_INTAKE_WEBHOOK_SECRET` - required with `FORGE_INTAKE_WEBHOOK_URL`. Sent as `Authorization: Bearer <secret>`; it must match the secret set on Forge. Without it, nothing is sent to Forge.
-- `FORGE_INTAKE_TIMEOUT_MS` - optional. Defaults to `5000`; kept short because it adds to the submission time when Forge is slow, inside the Netlify function time limit.
+- `FORGE_INTAKE_TIMEOUT_MS` - optional. Defaults to `5000`; a value that is not a positive number is ignored and the default used. It is the longest one send may take.
+- `FORGE_INTAKE_BUDGET_MS` - optional. Defaults to `9000`: the time one whole submission may take inside the Netlify function limit. The Forge send gets only what is left of it after the Power Automate step, less half a second, so a submission Power Automate accepted is never lost to the time limit; with too little left the Forge send is skipped and the skip is logged. Raise it only if the site's function time limit is known to be higher.
 
 Forge is a second destination, not a replacement: Power Automate keeps receiving every submission exactly as before. A failure to reach Forge (not configured, down, slow, or refusing the secret) is written to the function log, without the submission's content, and never fails the submission or changes the response the browser receives.
+
+A redirect from the Forge address is never followed, and a failed send is logged by its error class and network code only, never with the address, the secret or anything from the submission.
 
 Forge is tried only after the Power Automate step succeeds: if Power Automate refuses a submission, the browser is told and Forge is not sent it, so the two never disagree about what was accepted.
 

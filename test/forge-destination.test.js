@@ -80,3 +80,82 @@ test('an unreachable or slow Forge never fails the submission', async () => {
   answer.delay = 500;
   assert.deepEqual(await postToForge(PAYLOAD), { status: null, skipped: false });
 });
+
+test('a redirect is never followed, so the payload goes nowhere else', async () => {
+  const elsewhere = [];
+  const other = http.createServer((request, response) => {
+    elsewhere.push(request.method);
+    request.resume();
+    response.writeHead(202);
+    response.end('{}');
+  });
+  await new Promise((resolve) => other.listen(0, '127.0.0.1', resolve));
+  try {
+    server.removeAllListeners('request');
+    server.on('request', (request, response) => {
+      request.resume();
+      response.writeHead(307, { location: `http://127.0.0.1:${other.address().port}/taken` });
+      response.end();
+    });
+    process.env.FORGE_INTAKE_WEBHOOK_URL = `${origin}/api/v1/crm/intake-submissions`;
+    process.env.FORGE_INTAKE_WEBHOOK_SECRET = SECRET;
+    assert.deepEqual(await postToForge(PAYLOAD), { status: null, skipped: false });
+    assert.equal(elsewhere.length, 0);
+  } finally {
+    other.closeAllConnections();
+    other.close();
+  }
+});
+
+test('a failure is logged without the secret, the address or the payload', async () => {
+  const lines = [];
+  const original = { error: console.error, warn: console.warn };
+  console.error = (...parts) => lines.push(parts.join(' '));
+  console.warn = (...parts) => lines.push(parts.join(' '));
+  try {
+    // A secret the runtime refuses as a header value: its error message repeats the value.
+    process.env.FORGE_INTAKE_WEBHOOK_SECRET = `${SECRET}\nsecond-line`;
+    process.env.FORGE_INTAKE_WEBHOOK_URL = `${origin}/api/v1/crm/intake-submissions`;
+    assert.deepEqual(await postToForge(PAYLOAD), { status: null, skipped: false });
+    // An address the runtime refuses: its error message repeats the address.
+    process.env.FORGE_INTAKE_WEBHOOK_SECRET = SECRET;
+    process.env.FORGE_INTAKE_WEBHOOK_URL = 'http://user:address-password@127.0.0.1:9/private-path';
+    assert.deepEqual(await postToForge(PAYLOAD), { status: null, skipped: false });
+  } finally {
+    console.error = original.error;
+    console.warn = original.warn;
+  }
+  assert.equal(lines.length, 2);
+  for (const line of lines) {
+    for (const hidden of [SECRET, 'second-line', 'address-password', 'private-path', 'Test Fictional']) {
+      assert.equal(line.includes(hidden), false, `a log line repeats "${hidden}"`);
+    }
+  }
+});
+
+test('a timeout that is not a positive number falls back to the default and still sends', async () => {
+  process.env.FORGE_INTAKE_WEBHOOK_URL = `${origin}/api/v1/crm/intake-submissions`;
+  process.env.FORGE_INTAKE_WEBHOOK_SECRET = SECRET;
+  for (const value of ['abc', '0', '-5', '']) {
+    process.env.FORGE_INTAKE_TIMEOUT_MS = value;
+    assert.deepEqual(await postToForge(PAYLOAD), { status: 202, skipped: false }, `FORGE_INTAKE_TIMEOUT_MS=${value}`);
+  }
+  assert.equal(received.length, 4);
+});
+
+test('the send gets only what is left of the request, and is skipped when nothing is left', async () => {
+  process.env.FORGE_INTAKE_WEBHOOK_URL = `${origin}/api/v1/crm/intake-submissions`;
+  process.env.FORGE_INTAKE_WEBHOOK_SECRET = SECRET;
+  process.env.FORGE_INTAKE_BUDGET_MS = '9000';
+  // 8.9 s of a 9 s allowance already used: nothing is sent.
+  assert.deepEqual(await postToForge(PAYLOAD, { startedAt: 0, now: () => 8900 }), { status: null, skipped: true });
+  assert.equal(received.length, 0);
+  // 8.1 s used: 400 ms are left after the margin, less than the answer takes, so it stops there.
+  answer.delay = 1500;
+  const before = Date.now();
+  assert.deepEqual(await postToForge(PAYLOAD, { startedAt: 0, now: () => 8100 }), { status: null, skipped: false });
+  assert.ok(Date.now() - before < 1200, 'the send ran past what was left');
+  // Plenty left: sent and answered.
+  answer.delay = 0;
+  assert.deepEqual(await postToForge(PAYLOAD, { startedAt: 0, now: () => 1000 }), { status: 202, skipped: false });
+});
