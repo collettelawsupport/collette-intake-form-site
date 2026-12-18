@@ -3,10 +3,12 @@ const {
   errorResponse,
   jsonResponse,
   parseJsonBody,
+  postToForge,
   postToPowerAutomate,
 } = require('../../submission-utils');
 
 exports.handler = async (event) => {
+  const startedAt = Date.now();
   if (event.httpMethod !== 'POST') {
     return jsonResponse(405, { ok: false, message: 'Method not allowed.' });
   }
@@ -16,6 +18,7 @@ exports.handler = async (event) => {
     const body = parseJsonBody(event.body, event.isBase64Encoded);
     const payload = await createOnlinePayload(body);
     const webhookResult = await postToPowerAutomate(payload, { required: false });
+    await postToForge(payload, { startedAt });
 
     return jsonResponse(200, {
       ok: true,
